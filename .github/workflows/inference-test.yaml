@@ -13,14 +13,27 @@ jobs:
       mapping: ${{ steps.aws-start.outputs.mapping }}
       instances: ${{ steps.aws-start.outputs.instances }}
     steps:
+      # Inline OIDC → STS (replaces `aws-actions/configure-aws-credentials`; Open-Athena only allows GitHub- or Open-Athena-owned actions)
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE }}
-          aws-region: us-east-1
+        env:
+          ROLE_ARN: ${{ secrets.AWS_ROLE }}
+          AWS_REGION: us-east-1
+        run: |
+          set -euo pipefail
+          tok=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$tok"
+          creds=$(aws sts assume-role-with-web-identity --role-arn "$ROLE_ARN" --role-session-name "gha-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --web-identity-token "$tok" --duration-seconds 3600 --query Credentials --output json)
+          for k in AccessKeyId SecretAccessKey SessionToken; do echo "::add-mask::$(jq -r .$k <<<"$creds")"; done
+          {
+            echo "AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$creds")"
+            echo "AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$creds")"
+            echo "AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$creds")"
+            echo "AWS_REGION=$AWS_REGION"
+            echo "AWS_DEFAULT_REGION=$AWS_REGION"
+          } >> "$GITHUB_ENV"
       - name: Create cloud runner
         id: aws-start
-        uses: Open-Athena/ec2-gha@v2
+        uses: Open-Athena/ec2-gha@c194b927946c3698ec6c6c5083ac86b79a5ac880 # v2
         with:
           ec2_image_id: ami-0f7c4a792e3fb63c8
           ec2_instance_type: g4dn.xlarge
@@ -35,7 +48,7 @@ jobs:
         shell: bash -leo pipefail {0}
     steps:
       - name: Checkout scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           sparse-checkout: |
             inference-test
@@ -47,9 +60,16 @@ jobs:
         run: "docker version || true"
       - name: Check for nvidia-smi
         run: "nvidia-smi || true"
-      - uses: mamba-org/setup-micromamba@main
-        with:
-          environment-file: ci-scripts/inference-test/environment.yml
+      # Inline micromamba (replaces `mamba-org/setup-micromamba`; Open-Athena only allows GitHub- or Open-Athena-owned actions)
+      - name: Install micromamba, create env
+        run: |
+          export MAMBA_ROOT_PREFIX="$HOME/micromamba"
+          mkdir -p "$HOME/micromamba-bin"
+          curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xj -C "$HOME/micromamba-bin" bin/micromamba
+          "$HOME/micromamba-bin/bin/micromamba" create -y -n inference-test -f ci-scripts/inference-test/environment.yml
+          echo "MAMBA_ROOT_PREFIX=$MAMBA_ROOT_PREFIX" >> "$GITHUB_ENV"
+          echo "$HOME/micromamba-bin/bin" >> "$GITHUB_PATH"
+          echo "$MAMBA_ROOT_PREFIX/envs/inference-test/bin" >> "$GITHUB_PATH"
       - name: Test for GPU
         id: gpu_test
         run: python ci-scripts/inference-test/inference.py
